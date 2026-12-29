@@ -1,0 +1,93 @@
+name: crop-paper-figs
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install deps and fetch PDF
+        run: |
+          python -m pip install -q pymupdf pillow
+          for u in \
+            "https://www.medien.ifi.lmu.de/pubdb/publications/pub/haliburton2022mum/haliburton2022mum.pdf" \
+            "https://www-alt.medien.informatik.uni-muenchen.de/pubdb/publications/pub/haliburton2022mum/haliburton2022mum.pdf" \
+            "https://medien.ifi.lmu.de/pubdb/publications/pub/haliburton2022mum/haliburton2022mum.pdf"; do
+            echo "Trying $u"
+            curl -L -k -f --max-time 120 --retry 2 -A "Mozilla/5.0" -o paper.pdf "$u" || true
+            if [ -f paper.pdf ] && [ $(stat -c%s paper.pdf) -gt 500000 ] && [ "$(head -c 4 paper.pdf)" = "%PDF" ]; then
+              echo "Downloaded OK from $u, size $(stat -c%s paper.pdf)"
+              break
+            fi
+          done
+          ls -la paper.pdf
+          head -c 8 paper.pdf | xxd
+      - name: Crop figures
+        run: |
+          python - <<'PY'
+          import io, os
+          import pymupdf as fitz
+          from PIL import Image
+
+          pdf_path = 'paper.pdf'
+          doc = fitz.open(pdf_path)
+          print('page count:', len(doc))
+
+          # 1. box prototype from page 4 (index 3)
+          p4 = doc[3]
+          target = None
+          for img in p4.get_images(full=True):
+              xref, w, h = img[0], img[2], img[3]
+              if w > 1500 and h > 1000:
+                  target = xref
+                  break
+          data = doc.extract_image(target)['image']
+          im = Image.open(io.BytesIO(data)).convert('RGB')
+          im.save('box.png', 'PNG')
+          print('box saved', im.size)
+
+          # 2. boxplot Fig 3b page 6 (index 5)
+          p6 = doc[5]
+          pix = p6.get_pixmap(clip=fitz.Rect(50, 400, 300, 583), dpi=300)
+          pix.save('boxplot.png')
+          print('boxplot saved')
+
+          # 3. negative 3 rows + legend from page 7 (index 6)
+          p7 = doc[6]
+          rects = [
+              fitz.Rect(42, 143, 552, 199),
+              fitz.Rect(42, 199, 552, 254),
+              fitz.Rect(42, 254, 552, 310),
+              fitz.Rect(42, 434, 552, 456),
+          ]
+          strips = []
+          for r in rects:
+              pm = p7.get_pixmap(clip=r, dpi=300)
+              b = io.BytesIO(pm.tobytes('png'))
+              strips.append(Image.open(b).convert('RGB'))
+          maxw = max(s.width for s in strips)
+          totalh = sum(s.height for s in strips)
+          canvas = Image.new('RGB', (maxw, totalh), 'white')
+          y = 0
+          for s in strips:
+              canvas.paste(s, (0, y))
+              y += s.height
+          canvas.save('neg3.png', 'PNG')
+          print('neg3 saved', canvas.size)
+          PY
+      - name: Commit generated images
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          ls -la box.png boxplot.png neg3.png > BUILD_OK.txt
+          git add box.png boxplot.png neg3.png BUILD_OK.txt
+          git commit -m "add cropped 2022 paper figures" || echo "nothing to commit"
+          git push origin main
